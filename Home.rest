@@ -1,0 +1,66 @@
+IRSA AWS EKS
+
+aws eks describe-cluster --name AWS-MUM-UAT-NIYOMONEY --query "cluster.identity.oidc.issuer" --region ap-south-1 --output text
+https://oidc.eks.ap-south-1.amazonaws.com/id/16E13ECC6AAB65C83F391EE5AB01D4ED
+
+CLUSTER_NAME=AWS-MUM-UAT-NIYOMONEY
+REGION=ap-south-1
+NAMESPACE=default
+SERVICE_ACCOUNT=mytestaccount
+POLICY_ARN=arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess
+ROLE_NAME=s3-reader
+ISSUER_URL=$(aws eks describe-cluster \
+                       --name  $CLUSTER_NAME \
+                       --query cluster.identity.oidc.issuer \
+                       --region $REGION \
+                       --output text)
+echo $ISSUER_URL
+# STEP 1: create IAM role and attach the target policy:
+
+ISSUER_HOSTPATH=$(echo $ISSUER_URL | cut -f 3- -d'/')
+echo $ISSUER_HOSTPATH
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+echo $ACCOUNT_ID
+PROVIDER_ARN="arn:aws:iam::$ACCOUNT_ID:oidc-provider/$ISSUER_HOSTPATH"
+echo $PROVIDER_ARN
+
+cat > irp-trust-policy.json << EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "$PROVIDER_ARN"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "${ISSUER_HOSTPATH}:sub": "system:serviceaccount:$NAMESPACE:$SERVICE_ACCOUNT"
+        }
+      }
+    }
+  ]
+}
+EOF
+
+
+aws iam create-role \
+          --role-name $ROLE_NAME \
+          --assume-role-policy-document file://irp-trust-policy.json
+aws iam update-assume-role-policy \
+          --role-name $ROLE_NAME \
+          --policy-document file://irp-trust-policy.json
+aws iam attach-role-policy \
+          --role-name $ROLE_NAME \
+          --policy-arn $POLICY_ARN
+S3_ROLE_ARN=$(aws iam get-role \
+                        --role-name $ROLE_NAME \
+                        --query Role.Arn --output text)
+echo $S3_ROLE_ARN
+
+kubectl create sa $SERVICE_ACCOUNT
+
+kubectl annotate sa $SERVICE_ACCOUNT eks.amazonaws.com/role-arn=$S3_ROLE_ARN
+
+********
